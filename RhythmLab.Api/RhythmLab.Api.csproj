@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <ItemGroup>
+    <ProjectReference Include="../RhythmLab.Domain/RhythmLab.Domain.csproj" />
+    <ProjectReference Include="../RhythmLab.Infrastructure/RhythmLab.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>

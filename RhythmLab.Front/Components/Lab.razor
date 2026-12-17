@@ -1,0 +1,198 @@
+@page "/"
+@rendermode @(new InteractiveServerRenderMode(prerender: false))
+@inject IHttpClientFactory Clients
+
+<main>
+    <header>
+        <h1>Адаптивный опрос датчиков</h1>
+        <p>Сравнение числа измерений и задержки обнаружения на синтетическом пульсе.</p>
+    </header>
+
+    @if (error is not null)
+    {
+        <p role="alert" class="error">@error</p>
+    }
+
+    <div class="workspace" aria-busy="@busy">
+        <section>
+            <h2>@(editingId is null ? "Новый эксперимент" : $"Эксперимент № {editingId}")</h2>
+            <form @onsubmit="SaveAsync" @onsubmit:preventDefault>
+                <fieldset disabled="@busy">
+                    <label class="wide">Название<input @bind="name" @bind:event="oninput" required maxlength="80" /></label>
+                    <label>Длительность, с<input type="number" min="30" max="3600" @bind="duration" @bind:event="oninput" required /></label>
+                    <label>Интервал покоя, с<input type="number" min="2" max="30" @bind="quietInterval" @bind:event="oninput" required /></label>
+                    <label>Начало эпизода, с<input type="number" min="1" max="3599" @bind="episodeStart" @bind:event="oninput" required /></label>
+                    <label>Длина эпизода, с<input type="number" min="1" max="3599" @bind="episodeLength" @bind:event="oninput" required /></label>
+                    <div class="actions wide">
+                        <button class="primary" type="submit">@(editingId is null ? "Создать" : "Сохранить")</button>
+                        @if (editingId is not null)
+                        {
+                            <button type="button" @onclick="ResetForm">Новый</button>
+                        }
+                    </div>
+                </fieldset>
+            </form>
+        </section>
+
+        <section>
+            <div class="section-heading">
+                <h2>Эксперименты</h2>
+                <button disabled="@busy" @onclick="ReloadAsync">Обновить</button>
+            </div>
+            @if (experiments.Count == 0)
+            {
+                <p class="muted">Создайте эксперимент, чтобы сравнить два режима опроса.</p>
+            }
+            @foreach (var item in experiments)
+            {
+                <article @key="item.Id">
+                    <h3>@item.Name</h3>
+                    <p>@item.Duration с · интервал покоя @item.QuietInterval с · эпизод [@item.EpisodeStart–@(item.EpisodeStart + item.EpisodeLength)) с</p>
+                    <div class="actions">
+                        <button disabled="@busy" @onclick="() => OpenAsync(item.Id)">Открыть</button>
+                        <button disabled="@busy" class="primary" @onclick="() => CompareAsync(item)">Сравнить</button>
+                        <button disabled="@busy" class="danger" @onclick="() => pendingDelete = item.Id">Удалить</button>
+                    </div>
+                    @if (pendingDelete == item.Id)
+                    {
+                        <p>Удалить «@item.Name»?</p>
+                        <div class="actions">
+                            <button disabled="@busy" class="danger" @onclick="() => DeleteAsync(item.Id)">Подтвердить удаление</button>
+                            <button disabled="@busy" @onclick="() => pendingDelete = null">Отмена</button>
+                        </div>
+                    }
+                </article>
+            }
+        </section>
+    </div>
+
+    @if (result is { } comparison)
+    {
+        <section class="results" aria-live="polite">
+            <h2>Сравнение · @compared?.Name</h2>
+            <p class="saving">Сокращение числа опросов: @comparison.SavingPercent.ToString("0.0", System.Globalization.CultureInfo.GetCultureInfo("ru-RU")) %</p>
+            <table>
+                <thead><tr><th>Режим</th><th>Опросы</th><th>Первое обнаружение</th><th>Задержка</th></tr></thead>
+                <tbody>
+                    <tr><th scope="row">Фиксированный</th><td>@comparison.Fixed.Samples</td><td>@Seconds(comparison.Fixed.FirstDetection, "Пропуск")</td><td>@Seconds(comparison.Fixed.Delay, "—")</td></tr>
+                    <tr><th scope="row">Адаптивный</th><td>@comparison.Adaptive.Samples</td><td>@Seconds(comparison.Adaptive.FirstDetection, "Пропуск")</td><td>@Seconds(comparison.Adaptive.Delay, "—")</td></tr>
+                </tbody>
+            </table>
+            <p class="muted">Сокращение рассчитано по числу обращений к датчику при одинаковой стоимости одного опроса.</p>
+        </section>
+    }
+</main>
+
+@code {
+    private const string Endpoint = "api/experiments";
+    private List<ExperimentRow> experiments = [];
+    private int? editingId;
+    private int? pendingDelete;
+    private string name = "Длительный эпизод";
+    private int duration = 120;
+    private int quietInterval = 5;
+    private int episodeStart = 27;
+    private int episodeLength = 14;
+    private bool busy;
+    private string? error;
+    private Comparison? result;
+    private ExperimentRow? compared;
+
+    protected override Task OnInitializedAsync() => ReloadAsync();
+
+    private Task ReloadAsync() => RunAsync(LoadAsync);
+
+    private async Task LoadAsync(HttpClient api) =>
+        experiments = await api.GetFromJsonAsync<List<ExperimentRow>>(Endpoint) ?? [];
+
+    private Task OpenAsync(int id) => RunAsync(async api =>
+    {
+        var item = await api.GetFromJsonAsync<ExperimentRow>($"{Endpoint}/{id}")
+            ?? throw new HttpRequestException("Пустой ответ API.");
+        editingId = item.Id;
+        name = item.Name;
+        duration = item.Duration;
+        quietInterval = item.QuietInterval;
+        episodeStart = item.EpisodeStart;
+        episodeLength = item.EpisodeLength;
+    });
+
+    private Task SaveAsync() => RunAsync(async api =>
+    {
+        var settings = new ExperimentSettings(name, duration, quietInterval, episodeStart, episodeLength);
+        if (string.IsNullOrWhiteSpace(name) || !settings.EpisodeFits)
+        {
+            error = "Укажите название и поместите весь эпизод в длительность опыта.";
+            return;
+        }
+
+        var id = editingId;
+        using var response = id is null
+            ? await api.PostAsJsonAsync(Endpoint, settings)
+            : await api.PutAsJsonAsync($"{Endpoint}/{id}", settings);
+        response.EnsureSuccessStatusCode();
+        if (compared?.Id == id)
+            result = null;
+        ResetForm();
+        await LoadAsync(api);
+    });
+
+    private Task DeleteAsync(int id) => RunAsync(async api =>
+    {
+        using var response = await api.DeleteAsync($"{Endpoint}/{id}");
+        response.EnsureSuccessStatusCode();
+        pendingDelete = null;
+        if (editingId == id)
+            ResetForm();
+        if (compared?.Id == id)
+            result = null;
+        await LoadAsync(api);
+    });
+
+    private Task CompareAsync(ExperimentRow item) => RunAsync(async api =>
+    {
+        result = await api.GetFromJsonAsync<Comparison>($"{Endpoint}/{item.Id}/comparison");
+        compared = item;
+    });
+
+    private async Task RunAsync(Func<HttpClient, Task> operation)
+    {
+        if (busy)
+            return;
+        busy = true;
+        error = null;
+        try
+        {
+            using var api = Clients.CreateClient("Lab");
+            await operation(api);
+        }
+        catch (HttpRequestException ex)
+        {
+            error = ex.StatusCode is { } status
+                ? $"API вернул ошибку {(int)status}. Обновите список или проверьте параметры."
+                : "API недоступен. Проверьте, что сервер запущен.";
+        }
+        catch (OperationCanceledException)
+        {
+            error = "Сервер не ответил вовремя. Обновите список.";
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private void ResetForm()
+    {
+        editingId = null;
+        name = "";
+        duration = 120;
+        quietInterval = 5;
+        episodeStart = 27;
+        episodeLength = 14;
+    }
+
+    private static string Seconds(int? value, string missing) => value is int time ? $"{time} с" : missing;
+
+    public sealed record ExperimentRow(int Id, string Name, int Duration, int QuietInterval, int EpisodeStart, int EpisodeLength);
+}
